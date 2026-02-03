@@ -1,0 +1,22 @@
+/target
+/.idea
+.DS_Store
+
+# Backup files
+*.bak
+*~
+
+# Logs
+*.log
+/logs
+
+# OS specific
+Thumbs.db
+
+# Profiling artifacts
+flamegraph.svg
+perf.data
+perf.data.old
+*.trace
+heaptrack.*
+/Cargo.lock
