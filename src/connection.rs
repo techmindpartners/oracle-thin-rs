@@ -39,8 +39,8 @@
 //! ```
 
 use bytes::Bytes;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -153,20 +153,33 @@ impl OracleStream {
 }
 
 /// Transport implementation that wraps ConnectionInner for use with Protocol
+///
+/// The Protocol that owns this transport is stored inside ConnectionInner, so
+/// the handle back to ConnectionInner must be weak. A strong one would make a
+/// cycle (ConnectionInner -> Protocol -> transport -> ConnectionInner): a
+/// dropped Connection would never be freed and its socket would stay open.
 struct ConnectionTransport {
-    inner: Arc<Mutex<ConnectionInner>>,
+    inner: Weak<Mutex<ConnectionInner>>,
 }
 
 impl ConnectionTransport {
-    fn new(inner: Arc<Mutex<ConnectionInner>>) -> Self {
+    fn new(inner: Weak<Mutex<ConnectionInner>>) -> Self {
         Self { inner }
+    }
+
+    /// Get a strong handle for the length of one call.
+    ///
+    /// Fails with `ConnectionClosed` once the Connection has been dropped.
+    fn inner(&self) -> Result<Arc<Mutex<ConnectionInner>>> {
+        self.inner.upgrade().ok_or(Error::ConnectionClosed)
     }
 }
 
 #[async_trait::async_trait]
 impl Transport for ConnectionTransport {
     async fn send(&mut self, data: &[u8]) -> Result<()> {
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner()?;
+        let mut inner = inner.lock().await;
         inner.send(data).await
     }
 
@@ -175,7 +188,8 @@ impl Transport for ConnectionTransport {
     }
 
     async fn receive_packet(&mut self) -> Result<Packet> {
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner()?;
+        let mut inner = inner.lock().await;
 
         // Read large_sdu flag before borrowing stream
         let large_sdu = inner.large_sdu;
@@ -217,11 +231,15 @@ impl Transport for ConnectionTransport {
     }
 
     fn is_connected(&self) -> bool {
-        true
+        self.inner.strong_count() > 0
     }
 
     async fn close(&mut self) -> Result<()> {
-        let mut inner = self.inner.lock().await;
+        // Once the Connection is gone, its socket was closed when it was freed.
+        let Some(inner) = self.inner.upgrade() else {
+            return Ok(());
+        };
+        let mut inner = inner.lock().await;
         if let Some(mut stream) = inner.stream.take() {
             stream.shutdown().await.map_err(Error::Io)?;
         }
@@ -281,6 +299,22 @@ impl ConnectionInner {
             },
             protocol: None,
         }
+    }
+
+    /// Put the state behind its shared handle and set up the Protocol layer.
+    ///
+    /// The Protocol's transport gets only a weak handle back to the state
+    /// (see `ConnectionTransport`), so dropping the last `Connection` frees
+    /// the state and closes the socket.
+    fn into_shared(mut self) -> Arc<Mutex<ConnectionInner>> {
+        Arc::new_cyclic(|weak| {
+            let transport = ConnectionTransport::new(weak.clone());
+            self.protocol = Some(Protocol::new(
+                Arc::new(Mutex::new(transport)),
+                self.capabilities.clone(),
+            ));
+            Mutex::new(self)
+        })
     }
 
     /// Get the next sequence number (auto-increments, wraps at 255 to 1)
@@ -771,21 +805,11 @@ impl Connection {
         inner.state = ConnectionState::Connected;
 
         let conn = Connection {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: inner.into_shared(),
             config,
             closed: AtomicBool::new(false),
             id,
         };
-
-        // Initialize Protocol after stream is set up
-        {
-            let mut inner = conn.inner.lock().await;
-            let transport = ConnectionTransport::new(conn.inner.clone());
-            inner.protocol = Some(Protocol::new(
-                Arc::new(Mutex::new(transport)),
-                inner.capabilities.clone(),
-            ));
-        }
 
         // Perform connection handshake
         conn.perform_handshake().await?;
@@ -4749,8 +4773,9 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // Note: Can't do async cleanup in Drop
-        // Users should call close() explicitly
+        // Note: Can't do async cleanup in Drop, so no logoff is sent here.
+        // Users should call close() explicitly for a clean logoff. Dropping
+        // the last handle still frees ConnectionInner, which closes the socket.
         self.closed.store(true, Ordering::Relaxed);
     }
 }
@@ -4843,6 +4868,49 @@ mod tests {
         let info = ServerInfo::default();
         assert!(info.version.is_empty());
         assert_eq!(info.session_id, 0);
+    }
+
+    /// Dropping the last handle must free the connection state (and with it
+    /// the socket). The protocol layer lives inside that state, so its
+    /// transport must not hold a strong handle back to it, or the two keep
+    /// each other alive forever.
+    #[test]
+    fn test_connection_state_freed_after_last_handle_dropped() {
+        let shared = ConnectionInner::new_with_cache(10).into_shared();
+        assert!(
+            shared.try_lock().unwrap().protocol.is_some(),
+            "protocol layer should be set up"
+        );
+
+        let weak = Arc::downgrade(&shared);
+        drop(shared);
+
+        assert!(
+            weak.upgrade().is_none(),
+            "connection state is still alive after the last handle was dropped"
+        );
+    }
+
+    /// The transport must fail cleanly, not panic or hang, once the
+    /// connection state it points to is gone.
+    #[tokio::test]
+    async fn test_transport_after_connection_state_dropped() {
+        let shared = Arc::new(Mutex::new(ConnectionInner::new_with_cache(0)));
+        let mut transport = ConnectionTransport::new(Arc::downgrade(&shared));
+        assert!(transport.is_connected());
+
+        drop(shared);
+
+        assert!(!transport.is_connected());
+        assert!(matches!(
+            transport.send(b"x").await,
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(matches!(
+            transport.receive_packet().await,
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(transport.close().await.is_ok());
     }
 
     #[test]
