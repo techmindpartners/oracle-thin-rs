@@ -705,11 +705,7 @@ impl Statement {
 
         // Check following character is not alphanumeric
         let end_pos = pos + keyword.len();
-        if end_pos < len && chars[end_pos].is_alphanumeric() {
-            return false;
-        }
-
-        true
+        !(end_pos < len && chars[end_pos].is_alphanumeric())
     }
 
     /// Extract bind variable name starting at position
