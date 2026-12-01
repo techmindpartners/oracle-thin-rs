@@ -3780,8 +3780,10 @@ impl Connection {
                     let text = if locator.uses_var_length_charset() {
                         // UTF-16 BE encoding
                         let chars: Vec<u16> = data
-                            .chunks_exact(2)
-                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_be_bytes(*c))
                             .collect();
                         String::from_utf16_lossy(&chars)
                     } else {
